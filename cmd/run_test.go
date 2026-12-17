@@ -63,6 +63,8 @@ func (s *fakeStream) ResumeToken() []byte {
 	return []byte(s.events[s.pos-1].token)
 }
 
+func (s *fakeStream) Close(context.Context) error { return nil }
+
 // insertEvent builds an insert whose fullDocument has the Go types the driver
 // decodes a change event into.
 func insertEvent(t *testing.T, doc bson.D) mongo.ChangeEvent {

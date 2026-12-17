@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -214,6 +215,132 @@ func TestBatchDedupKeyIncludesNamespace(t *testing.T) {
 	}
 	if actions[1].Namespace != "tenant-new" || actions[1].Type != transform.ActionUpsert {
 		t.Errorf("actions[1] = %s/%d, want tenant-new/ActionUpsert", actions[1].Namespace, actions[1].Type)
+	}
+}
+
+// TestBatchMergesCollidingActions checks how a later action for a queued
+// (Namespace, DocumentID) combines with the earlier one. Turbopuffer ignores a
+// patch to a document it does not have, so a patch cannot replace a queued
+// upsert, and a patch carries only the fields its update changed, so it cannot
+// replace a queued patch. Case names are the MongoDB operations behind the
+// actions: insert and replace map to an upsert, update to a patch.
+func TestBatchMergesCollidingActions(t *testing.T) {
+	tests := []struct {
+		name   string
+		events [][]transform.Action // the actions of each Add, in order
+		want   []transform.Action
+	}{
+		{
+			name: "update after insert",
+			events: [][]transform.Action{
+				{{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 1, Attributes: map[string]any{"x": 1, "y": 1, "z": 1}}},
+				{{Type: transform.ActionPatch, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"y": 2, "z": nil}}},
+			},
+			want: []transform.Action{
+				{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 1, "y": 2, "z": nil}},
+			},
+		},
+		{
+			name: "update after update",
+			events: [][]transform.Action{
+				{{Type: transform.ActionPatch, DocumentID: "a", ClusterTime: 1, Attributes: map[string]any{"x": 1, "z": 1}}},
+				{{Type: transform.ActionPatch, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"y": 2, "z": nil}}},
+			},
+			want: []transform.Action{
+				{Type: transform.ActionPatch, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 1, "y": 2, "z": nil}},
+			},
+		},
+		{
+			name: "update after delete",
+			events: [][]transform.Action{
+				{{Type: transform.ActionDelete, DocumentID: "a", ClusterTime: 1}},
+				{{Type: transform.ActionPatch, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 2}}},
+			},
+			want: []transform.Action{
+				{Type: transform.ActionDelete, DocumentID: "a", ClusterTime: 1},
+			},
+		},
+		{
+			// The upsert into the new namespace must survive the patch, or the
+			// document ends up in neither namespace.
+			name: "update after namespace transition",
+			events: [][]transform.Action{
+				{
+					{Type: transform.ActionDelete, Namespace: "tenant-old", DocumentID: "a", ClusterTime: 1},
+					{Type: transform.ActionUpsert, Namespace: "tenant-new", DocumentID: "a", ClusterTime: 1, Attributes: map[string]any{"x": 1, "y": 1}},
+				},
+				{{Type: transform.ActionPatch, Namespace: "tenant-new", DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"y": 2}}},
+			},
+			want: []transform.Action{
+				{Type: transform.ActionDelete, Namespace: "tenant-old", DocumentID: "a", ClusterTime: 1},
+				{Type: transform.ActionUpsert, Namespace: "tenant-new", DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 1, "y": 2}},
+			},
+		},
+		{
+			name: "delete after update",
+			events: [][]transform.Action{
+				{{Type: transform.ActionPatch, DocumentID: "a", ClusterTime: 1, Attributes: map[string]any{"x": 1}}},
+				{{Type: transform.ActionDelete, DocumentID: "a", ClusterTime: 2}},
+			},
+			want: []transform.Action{
+				{Type: transform.ActionDelete, DocumentID: "a", ClusterTime: 2},
+			},
+		},
+		{
+			// A replace writes the whole document, so a field it dropped must
+			// not survive from the insert.
+			name: "replace after insert",
+			events: [][]transform.Action{
+				{{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 1, Attributes: map[string]any{"x": 1, "y": 1}}},
+				{{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 2}}},
+			},
+			want: []transform.Action{
+				{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 2}},
+			},
+		},
+		{
+			// Only a patch keeps the earlier action's type.
+			name: "replace after update",
+			events: [][]transform.Action{
+				{{Type: transform.ActionPatch, DocumentID: "a", ClusterTime: 1, Attributes: map[string]any{"x": 1}}},
+				{{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 2, "y": 2}}},
+			},
+			want: []transform.Action{
+				{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 2, "y": 2}},
+			},
+		},
+		{
+			// Only a patch is dropped after a delete.
+			name: "insert after delete",
+			events: [][]transform.Action{
+				{{Type: transform.ActionDelete, DocumentID: "a", ClusterTime: 1}},
+				{{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 2}}},
+			},
+			want: []transform.Action{
+				{Type: transform.ActionUpsert, DocumentID: "a", ClusterTime: 2, Attributes: map[string]any{"x": 2}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spy := &flushSpy{}
+			b := New(context.Background(), testConfig(9999, 60000), spy.fn())
+			defer b.Close(context.Background())
+
+			for i, actions := range tt.events {
+				if err := b.Add(context.Background(), actions, []byte(fmt.Sprintf("t%d", i))); err != nil {
+					t.Fatalf("Add(%d): %v", i, err)
+				}
+			}
+			if err := b.Flush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := spy.lastCall().actions; !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("flushed %+v\nwant %+v", got, tt.want)
+			}
+		})
 	}
 }
 

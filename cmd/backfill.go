@@ -47,7 +47,7 @@ func runBackfill() error {
 		schema: turbopuffer.BuildSchema(collCfg.Mapping.Fields),
 		writer: writer.New(turbopuffer.New(cfg.TurbopufferAPIKey, cfg.TurbopufferRegion), dlqWriter),
 		dlq:    dlqWriter,
-		store:  store,
+		store:  storeAdapter{store},
 	}
 	return p.backfill(ctx)
 }
