@@ -25,14 +25,26 @@ type tpufCall struct {
 	actions   []transform.Action
 }
 
-// fakeTpuf records every Write. WriteBatch writes namespaces concurrently, so
-// calls are guarded by mu.
+// fakeTpuf records every successful Write. WriteBatch writes namespaces
+// concurrently, so calls are guarded by mu.
 type fakeTpuf struct {
 	mu    sync.Mutex
 	calls []tpufCall
+	// hook, if set, runs before each write is recorded. A non-nil error fails
+	// the write. It may block to hold the write.
+	hook func(ctx context.Context, actions []transform.Action) error
 }
 
-func (f *fakeTpuf) Write(_ context.Context, namespace string, _ map[string]tpuf.AttributeSchemaConfigParam, actions []transform.Action) error {
+func (f *fakeTpuf) Write(ctx context.Context, namespace string, _ map[string]tpuf.AttributeSchemaConfigParam, actions []transform.Action) error {
+	// Like a real write, fail on a cancelled context.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.hook != nil {
+		if err := f.hook(ctx, actions); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, tpufCall{namespace: namespace, actions: actions})
@@ -53,7 +65,11 @@ type recordingDLQ struct {
 	err   error // returned from every Write, after the call is recorded
 }
 
-func (d *recordingDLQ) Write(_ context.Context, entries ...mongo.DLQEntry) error {
+func (d *recordingDLQ) Write(ctx context.Context, entries ...mongo.DLQEntry) error {
+	// Like a real write, fail on a cancelled context, without recording.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls = append(d.calls, slices.Clone(entries))

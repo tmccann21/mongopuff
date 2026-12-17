@@ -78,7 +78,7 @@ func runCDC() error {
 			schema: turbopuffer.BuildSchema(coll.Mapping.Fields),
 			writer: w,
 			dlq:    dlqWriter,
-			store:  store,
+			store:  storeAdapter{store},
 		}
 		wg.Add(1)
 		go func() {
@@ -111,12 +111,13 @@ const shutdownTimeoutWarnAbove = 30 * time.Second
 // saved resume token is useless and the collection must be re-backfilled.
 var errRebackfillRequired = errors.New("oplog position lost (re-backfill required)")
 
-// changeStream is the part of *mongo.LiveChangeStream that consumeStream uses.
+// changeStream is the part of *mongo.LiveChangeStream that the CDC pipeline uses.
 type changeStream interface {
 	Next(ctx context.Context) bool
 	Event() mongo.ChangeEvent
 	Err() error
 	ResumeToken() []byte
+	Close(ctx context.Context) error
 }
 
 // consumeStream adds each event's actions to batcher until the stream ends.
